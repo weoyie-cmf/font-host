@@ -8,69 +8,132 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-// 字体存储路径 - Zeabur持久化存储挂载点
 const FONT_DIR = process.env.FONT_DIR || './fonts';
 
-// 确保字体目录存在
 if (!fs.existsSync(FONT_DIR)) {
   fs.mkdirSync(FONT_DIR, { recursive: true });
 }
 
-// 配置文件上传
+const FORMAT_MAP = {
+  '.ttf': 'truetype',
+  '.otf': 'opentype',
+  '.woff': 'woff',
+  '.woff2': 'woff2',
+};
+
+const SUPPORTED_EXTS = Object.keys(FORMAT_MAP);
+
 const storage = multer.diskStorage({
   destination: (req, file, cb) => cb(null, FONT_DIR),
   filename: (req, file, cb) => {
-    // 保留原始文件名，处理中文
     const originalName = Buffer.from(file.originalname, 'latin1').toString('utf8');
     cb(null, originalName);
-  }
+  },
 });
 
 const upload = multer({
   storage,
+  limits: { fileSize: 50 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
-    if (['.ttf', '.otf', '.woff', '.woff2'].includes(ext)) {
+    if (SUPPORTED_EXTS.includes(ext)) {
       cb(null, true);
     } else {
       cb(new Error('只支持 ttf, otf, woff, woff2 格式'));
     }
-  }
+  },
 });
 
-// 静态文件服务 - 让字体可以被直接访问
-app.use('/fonts', express.static(FONT_DIR));
+function getFontFiles() {
+  return fs.readdirSync(FONT_DIR).filter((f) =>
+    SUPPORTED_EXTS.includes(path.extname(f).toLowerCase())
+  );
+}
 
-// 前端页面
+function generateFontFaceCSS(fileName, baseUrl) {
+  const ext = path.extname(fileName).toLowerCase();
+  const fontFamily = path.basename(fileName, ext);
+  const format = FORMAT_MAP[ext] || 'truetype';
+  const encodedName = encodeURIComponent(fileName);
+  const fontUrl = baseUrl ? `${baseUrl}/fonts/${encodedName}` : `/fonts/${encodedName}`;
+
+  return `@font-face {
+  font-family: '${fontFamily}';
+  src: url('${fontUrl}') format('${format}');
+  font-display: swap;
+}`;
+}
+
+app.use('/fonts', express.static(FONT_DIR, {
+  setHeaders: (res) => {
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  },
+}));
+
 app.use(express.static('public'));
 
-// API：获取字体列表
+app.get('/css', (req, res) => {
+  const baseUrl = req.query.base || '';
+  const files = getFontFiles();
+  const css = files.map((f) => generateFontFaceCSS(f, baseUrl)).join('\n\n');
+  res.setHeader('Content-Type', 'text/css; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.send(css || '/* 暂无字体 */');
+});
+
+app.get('/css/:name', (req, res) => {
+  const fileName = decodeURIComponent(req.params.name);
+  const filePath = path.join(FONT_DIR, fileName);
+
+  if (!fs.existsSync(filePath)) {
+    res.setHeader('Content-Type', 'text/css; charset=utf-8');
+    return res.status(404).send('/* font not found */');
+  }
+
+  const baseUrl = req.query.base || '';
+  const css = generateFontFaceCSS(fileName, baseUrl);
+  res.setHeader('Content-Type', 'text/css; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.send(css);
+});
+
 app.get('/api/fonts', (req, res) => {
-  const files = fs.readdirSync(FONT_DIR);
-  const fonts = files
-    .filter(f => ['.ttf', '.otf', '.woff', '.woff2'].includes(path.extname(f).toLowerCase()))
-    .map(f => ({
+  const files = getFontFiles();
+  const fonts = files.map((f) => {
+    const ext = path.extname(f).toLowerCase();
+    const stat = fs.statSync(path.join(FONT_DIR, f));
+    return {
       name: f,
+      family: path.basename(f, ext),
+      ext: ext.replace('.', '').toUpperCase(),
       url: `/fonts/${encodeURIComponent(f)}`,
-      size: fs.statSync(path.join(FONT_DIR, f)).size
-    }));
+      cssUrl: `/css/${encodeURIComponent(f)}`,
+      size: stat.size,
+      mtime: stat.mtime.toISOString(),
+    };
+  });
   res.json(fonts);
 });
 
-// API：上传字体
 app.post('/api/upload', upload.single('font'), (req, res) => {
   if (!req.file) {
     return res.status(400).json({ error: '请选择文件' });
   }
   const originalName = Buffer.from(req.file.originalname, 'latin1').toString('utf8');
+  const ext = path.extname(originalName).toLowerCase();
   res.json({
     success: true,
     name: originalName,
-    url: `/fonts/${encodeURIComponent(originalName)}`
+    family: path.basename(originalName, ext),
+    url: `/fonts/${encodeURIComponent(originalName)}`,
+    cssUrl: `/css/${encodeURIComponent(originalName)}`,
+    size: req.file.size,
   });
 });
 
-// API：删除字体
 app.delete('/api/fonts/:name', (req, res) => {
   const fileName = decodeURIComponent(req.params.name);
   const filePath = path.join(FONT_DIR, fileName);
@@ -85,5 +148,5 @@ app.delete('/api/fonts/:name', (req, res) => {
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-  console.log(`服务运行在端口 ${PORT}`);
+  console.log(`✦ Font Host 运行在端口 ${PORT}`);
 });
